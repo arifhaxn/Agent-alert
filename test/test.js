@@ -12,7 +12,7 @@ const SCRIPT = path.join(__dirname, '..', 'agent-phone.js');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ME = 42;
 
-async function world({ idle = 9999, quick, config = {}, bot = true } = {}) {
+async function world({ idle = 9999, quick, seen, config = {}, bot = true } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-phone-test-'));
   const dir = path.join(home, '.agent-phone');
   fs.mkdirSync(dir);
@@ -44,6 +44,7 @@ async function world({ idle = 9999, quick, config = {}, bot = true } = {}) {
     ...process.env, HOME: home, USERPROFILE: home, AGENT_PHONE_API: `http://127.0.0.1:${server.address().port}`, AGENT_PHONE_FAKE_IDLE: idleFile,
   };
   if (quick) env.AGENT_PHONE_QUICK = String(quick);
+  if (seen) env.AGENT_PHONE_SEEN = String(seen);
   for (const k of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'COPILOT_HOME', 'AGENT_PHONE_HOME']) delete env[k];
   let up = 1;
   const w = {
@@ -55,7 +56,7 @@ async function world({ idle = 9999, quick, config = {}, bot = true } = {}) {
       child.stdout.on('data', (d) => { out.stdout += d; });
       child.stderr.on('data', (d) => { out.stderr += d; });
       child.stdin.end(input === undefined ? '' : JSON.stringify(input));
-      out.done = new Promise((r) => child.on('close', (code) => { out.code = code; r(out); }));
+      out.done = new Promise((r) => child.on('close', (code) => { out.code = code; if (code === null || code > 200) w.crashed = `exit code ${code}: ${args.join(' ')}`; r(out); }));
       return out;
     },
     run: (...a) => w.start(...a).done,
@@ -64,7 +65,7 @@ async function world({ idle = 9999, quick, config = {}, bot = true } = {}) {
       throw new Error(`expected ${n} messages, got ${w.sent().length}`);
     },
     tap: (id, data) => updates.push({ update_id: up++, callback_query: { id: 'q', from: { id: ME }, data, message: { message_id: id } } }),
-    type: (text, date = Date.now() / 1000 + 1, from = ME) => updates.push({ update_id: up++, message: { text, date: Math.floor(date), from: { id: from }, chat: { id: ME } } }),
+    type: (text, date = Date.now() / 1000 + 1, from = ME, replyTo) => updates.push({ update_id: up++, message: { ...(replyTo ? { reply_to_message: { message_id: replyTo } } : {}), text, date: Math.floor(date), from: { id: from }, chat: { id: ME } } }),
     close() { server.closeAllConnections(); server.close(); try { fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {} },
   };
   return w;
@@ -141,6 +142,22 @@ const tests = {
     await sleep(900);
     assert.strictEqual(w.sent().length, 0);
   }],
+  'still using the PC after it finished: no note later': [{ idle: 0, seen: 0.3 }, async (w) => {
+    await w.run(['hook', 'claude', 'prompt'], { ...base, prompt: 'hi' });
+    const h = w.start(['hook', 'claude', 'chat'], { ...base, last_assistant_message: 'Done.' });
+    await w.run(['hook', 'codex', 'done'], { ...base, session_id: 's2', last_assistant_message: 'Done.' });
+    await sleep(1500);
+    w.idle(500);
+    await sleep(900);
+    assert.strictEqual(w.sent().length, 0);
+    assert.strictEqual((await h.done).code, 0);
+  }],
+  'an open question still alerts, even if you kept using the PC': [{ idle: 0, seen: 0.3 }, async (w) => {
+    await w.run(['hook', 'codex', 'ask'], bash);
+    await sleep(1200);
+    w.idle(500);
+    assert.match((await w.message()).text, /waiting for you/);
+  }],
   '"done auto": long task at the PC sends a note at once': [{ idle: 1, quick: 0.2, config: { done: 'auto' } }, async (w) => {
     await w.run(['hook', 'claude', 'prompt'], { ...base, prompt: 'big job' });
     await sleep(300);
@@ -188,6 +205,56 @@ const tests = {
     w.idle(500);
     assert.match((await w.message()).text, /Codex is waiting for you at the computer/);
   }],
+  async 'claude: reply to a finished note, then a short chat'(w) {
+    await w.run(['hook', 'claude', 'prompt'], { ...base, prompt: 'Build it' });
+    const h = w.start(['hook', 'claude', 'chat'], { ...base, last_assistant_message: 'Built. ' + 'More text here. '.repeat(60) });
+    const m = await w.message();
+    assert.match(m.text, /reply to this message/);
+    w.tap(m.id, 'more');
+    await w.message(2);
+    w.type('Make the button blue');
+    const out = await h.done;
+    assert.strictEqual(out.code, 2);
+    assert.match(out.stderr, /sent you this message from their own phone[\s\S]*Make the button blue$/);
+    w.idle(1); // talking from the phone: answers come at once, even if the PC is in use
+    const h2 = w.start(['hook', 'claude', 'chat'], { ...base, stop_hook_active: true, last_assistant_message: 'It is blue now.' });
+    assert.match((await w.message(3)).text, /^💬 Claude replied[\s\S]*It is blue now/);
+    await w.run(['hook', 'claude', 'prompt'], { ...base, prompt: 'typed on the PC' });
+    const end = await h2.done;
+    assert.strictEqual(end.code, 0);
+    assert.strictEqual(end.stderr, '');
+    assert.doesNotMatch(w.calls.filter((c) => c.method === 'editMessageText').pop().text, /reply to this message/);
+  },
+  async 'two open chats: replies go to the right one'(w) {
+    const a = w.start(['hook', 'claude', 'chat'], { ...base, session_id: 'A', last_assistant_message: 'a' });
+    const ma = await w.message(1);
+    const b = w.start(['hook', 'claude', 'chat'], { ...base, session_id: 'B', last_assistant_message: 'b' });
+    await w.message(2);
+    await sleep(300);
+    w.type('which?');
+    assert.match((await w.message(3)).text, /use Reply/);
+    w.type('for A', undefined, ME, ma.id);
+    assert.match((await a.done).stderr, /for A$/);
+    assert.strictEqual(b.code, undefined);
+    await w.run(['hook', 'claude', 'end'], { ...base, session_id: 'B' });
+    assert.strictEqual((await b.done).code, 0);
+  },
+  async 'codex: reply while away'(w) {
+    const h = w.start(['hook', 'codex', 'chat'], { ...base, last_assistant_message: 'ok' });
+    await w.message();
+    w.type('now add tests');
+    const o = JSON.parse((await h.done).stdout);
+    assert.strictEqual(o.decision, 'block');
+    assert.match(o.reason, /now add tests$/);
+  },
+  async 'codex: coming back ends the wait'(w) {
+    const h = w.start(['hook', 'codex', 'chat'], { ...base, last_assistant_message: 'ok' });
+    await w.message();
+    w.idle(1);
+    const o = await h.done;
+    assert.strictEqual(o.stdout, '');
+    assert.strictEqual(o.code, 0);
+  },
   async 'cursor, gemini, copilot and antigravity notes'(w) {
     const c = { conversation_id: 'c', workspace_roots: ['/x/blog'] };
     const p = await w.run(['hook', 'cursor', 'prompt'], { ...c, prompt: 'Fix menu' });
@@ -269,7 +336,7 @@ const tests = {
       const [name, t] = job;
       const [opts, fn] = Array.isArray(t) ? t : [{}, t];
       const w = await world(opts);
-      try { await fn(w); console.log('ok    ' + name); } catch (e) { failed++; console.log(`FAIL  ${name}\n      ${e.stack}`); } finally { w.close(); }
+      try { await fn(w); assert.ok(!w.crashed, w.crashed); console.log('ok    ' + name); } catch (e) { failed++; console.log(`FAIL  ${name}\n      ${e.stack}`); } finally { w.close(); }
     }
   };
   await Promise.all(Array.from({ length: 4 }, worker));

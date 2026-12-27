@@ -4,6 +4,7 @@ Your AI coding agents, on your phone, through Telegram.
 
 - **Task finished?** You get a short note saying what was done.
 - **The agent needs your OK?** With Claude Code and Codex, you can tap Yes or No on your phone.
+- **Want to say something back?** With Claude Code and Codex, reply to the note. Your message goes into the same chat, and the answer comes back to your phone.
 - **It stopped because of a problem?** Where the agent reports it, you hear about that too.
 
 It is one file, with nothing to install except Node.js. Messages are written in plain language, for example:
@@ -22,15 +23,15 @@ The login page is ready. You can sign in with email or Google.
 
 ## What works with which agent
 
-| Agent | Finished note | Agent is waiting | Answer from the phone |
-|---|---|---|---|
-| Claude Code (terminal, desktop app) | ✅ | ✅ | ✅ |
-| Codex (on your computer) | ✅ | ✅ | ✅ Yes / No |
-| Cursor | ✅ | – | – |
-| GitHub Copilot CLI | ✅ | ✅ | – |
-| Gemini CLI | ✅ | ✅ | – |
-| Google Antigravity | ✅ | – | – |
-| Any other agent or script | ✅ with [one extra step](#any-other-agent) | – | – |
+| Agent | Finished note | Agent is waiting | Answer from the phone | Chat from the phone |
+|---|---|---|---|---|
+| Claude Code (terminal, desktop app) | ✅ | ✅ | ✅ | ✅ |
+| Codex (on your computer) | ✅ | ✅ | ✅ Yes / No | ✅ |
+| Cursor | ✅ | – | – | – |
+| GitHub Copilot CLI | ✅ | ✅ | – | – |
+| Gemini CLI | ✅ | ✅ | – | – |
+| Google Antigravity | ✅ | – | – | – |
+| Any other agent or script | ✅ with [one extra step](#any-other-agent) | – | – | – |
 
 **Tested so far:** Claude Code on Windows is the only one tried in the real app. The others follow each tool's published documentation and pass tests with simulated events, but have not been tried in the real apps yet. Mac and Linux have not been tried either. If something does not work, please open an issue.
 
@@ -70,12 +71,13 @@ Everyone needs their own bot. Do not share your token: anyone who has it can con
 ## How it behaves
 
 - **Questions** go to your phone after 2 minutes without mouse or keyboard input.
-- **Finished notes** arrive only when you are away from the computer. If you are still using it, the note waits until you leave, and is cancelled if you send that chat a new message first. You can [change this](#commands).
+- **Finished notes** arrive only when you are away from the computer. If you keep using the mouse or keyboard for more than 10 seconds after a task ends, agent-phone assumes you saw the result and sends no note, even if you were in another window. You can [change this](#commands).
 - **Nothing is ever approved without your answer.** If you do not answer, the agent keeps waiting or asks on the computer.
 - To say no and explain why, just type a message instead of tapping a button.
-- If several questions are open, use Telegram's **Reply** on the one you mean.
+- If several chats or questions are open, use Telegram's **Reply** on the message you mean.
 - **Codex:** while your phone has the question, the computer may not show it. Touch the mouse and it moves back to the computer.
-- You cannot start a new task by replying to a finished note.
+- **Chatting from your phone:** reply to a finished note to ask something or give more work. The chat listens for up to 8 hours, until you type in it on the computer or close it. You can continue chats that sent you a note, but not start new ones.
+- **Codex, chatting:** Codex looks busy on the computer while it waits for your reply. Touch the mouse and it is free again.
 - Your computer must be awake and online.
 
 ## Commands
@@ -119,11 +121,13 @@ You get a message when it ends, including whether it failed.
 - Messages go through Telegram. They can include your prompts, commands, file names and parts of files. Do not use this for work that must not leave your computer.
 - Your token is stored on your computer in `.agent-phone/config.json` in your user folder. Never upload that file.
 - Only your own Telegram account can answer. Messages from anyone else are ignored.
+- Anyone who can open your Telegram can give your agents work, so keep your phone locked.
 
 ## If something does not work
 
 - **Nothing arrives:** run `status`, then `test`. If the test works, restart the agent.
-- **Codex sends nothing:** approve the hooks (see above).
+- **Codex sends nothing:** approve the hooks (see above). After updating agent-phone, Codex may ask you to approve them again.
+- **`claude -p` sends no note:** Claude closes background helpers when such a run ends. Use `run --` in front of it instead.
 - **Mac:** away detection is built in. **Linux:** install `xprintidle`, otherwise questions always go to the phone.
 - **Restore your settings:** setup keeps a copy of each existing settings file, ending in `.before-agent-phone`.
 

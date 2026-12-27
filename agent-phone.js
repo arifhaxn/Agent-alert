@@ -42,6 +42,7 @@ const OLD_DIR = path.join(CLAUDE_DIR, 'phone-bridge'); // the earlier, Claude-on
 
 const WAIT_MINUTES = 480; // after this, only the prompt on the PC remains
 const AWAY_SECONDS = 120;
+const SEEN_SECONDS = Number(process.env.AGENT_PHONE_SEEN) || 10; // still using the PC this long after a task ended: you saw it
 const NOTE_MINUTES = 60; // how long a note waits for you to leave the PC
 const QUICK_SECONDS = Number(process.env.AGENT_PHONE_QUICK) || 60; // shorter tasks only send a note if you are away
 
@@ -49,6 +50,13 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const readJson = (f) => JSON.parse(fs.readFileSync(f, 'utf8').replace(/^\uFEFF/, ''));
 const remove = (f) => { try { fs.unlinkSync(f); } catch {} };
 const makeDirs = () => { for (const d of [PENDING, INBOX, TASKS, JOBS, ENDED]) fs.mkdirSync(d, { recursive: true }); };
+
+// Lets Node close by itself. Calling process.exit() right after a network call
+// can crash Node on Windows, and the agent would then ignore your answer.
+function finish(code) {
+  process.exitCode = code;
+  setTimeout(() => process.exit(code), 5000).unref();
+}
 
 let cfg = null;
 
@@ -210,7 +218,8 @@ function watchIdle() {
 }
 
 // Resolves true once you are away, or false when shouldStop() says so.
-async function waitUntilAway(shouldStop) {
+// With seenAfter (a time), also false if you use the PC later than that.
+async function waitUntilAway(shouldStop, seenAfter = Infinity) {
   const limit = cfg.awaySeconds || AWAY_SECONDS;
   const watch = watchIdle();
   try {
@@ -219,6 +228,7 @@ async function waitUntilAway(shouldStop) {
       const idle = watch.get();
       if (idle === null) return true; // cannot tell, so do not leave you waiting
       if (idle !== undefined && idle >= limit) return true;
+      if (idle !== undefined && Date.now() - idle * 1000 > seenAfter) return false;
       await sleep(process.env.AGENT_PHONE_FAKE_IDLE ? 150 : 2000);
     }
     return false;
@@ -396,8 +406,8 @@ async function route(u) {
     if (open.length === 1) id = open[0][0];
   }
   if (id && live.has(id)) return deliver(id, u.update_id, { text: m.text });
-  await say(id ? 'That message is not waiting for an answer.'
-    : 'More than one question is open. Please swipe the one you mean and use Reply.').catch(() => {});
+  await say(id ? 'That chat is not listening to that message anymore. Reply to its newest message, or use the computer.'
+    : 'More than one chat is open. Please swipe the message you mean and use Reply.').catch(() => {});
 }
 
 async function listenOnce(seconds) {
@@ -425,13 +435,13 @@ function takeAnswer(messageId) {
 
 // Sends one message, waits, and passes each answer to onAnswer until it
 // returns something other than undefined. null means it ended without one.
-async function ask(text, keyboard, shouldStop, onAnswer, listenSeconds = 10) {
+async function ask(text, keyboard, shouldStop, onAnswer, { listenSeconds = 10, closed } = {}) {
   const sent = await say(text, { reply_markup: { inline_keyboard: keyboard } });
   const id = String(sent.message_id);
   const mark = path.join(PENDING, id);
   fs.writeFileSync(mark, `${process.pid} ${sent.date || 0}`);
   let result = null;
-  let note = '💻 Closed. You answered on the computer, or it is no longer needed.';
+  let note = closed === undefined ? '💻 Closed. You answered on the computer, or it is no longer needed.' : '';
   try {
     while (!shouldStop()) {
       const a = takeAnswer(id);
@@ -451,13 +461,20 @@ async function ask(text, keyboard, shouldStop, onAnswer, listenSeconds = 10) {
     remove(mark);
   }
   await tg('editMessageText', {
-    chat_id: cfg.chatId, message_id: sent.message_id, text: text.slice(0, 3600) + '\n\n' + short(note, 300),
+    chat_id: cfg.chatId, message_id: sent.message_id, text: ((closed === undefined ? text : closed).slice(0, 3600) + '\n\n' + short(note, 300)).trim(),
     link_preview_options: { is_disabled: true },
   }).catch(() => {});
   return result;
 }
 
 // ---------- questions you can answer from the phone ----------
+
+async function sendAll(full, replyTo) {
+  for (let i = 0; i < Math.min(full.length, 11400); i += 3800) {
+    await say(full.slice(i, i + 3800), { reply_parameters: { message_id: Number(replyTo), allow_sending_without_reply: true } }).catch(() => {});
+  }
+  if (full.length > 11400) await say('That is only the first part. The rest is too long for Telegram, so please check it on the computer.').catch(() => {});
+}
 
 async function onPermission(agent, ev, project, shouldStop, listenSeconds) {
   const plan = ev.tool_name === 'ExitPlanMode';
@@ -475,15 +492,11 @@ async function onPermission(agent, ev, project, shouldStop, listenSeconds) {
     }
     if (a.button === 'no') return { value: { behavior: 'deny', message: 'The user said no from their phone.' }, note: '❌ You said no' };
     if (a.button === 'more') {
-      const full = plan ? String(input.plan || '') : details(ev.tool_name, input);
-      for (let i = 0; i < Math.min(full.length, 11400); i += 3800) {
-        await say(full.slice(i, i + 3800), { reply_parameters: { message_id: Number(id), allow_sending_without_reply: true } }).catch(() => {});
-      }
-      if (full.length > 11400) await say('That is only the first part. The rest is too long for Telegram, so please check it on the computer.').catch(() => {});
+      await sendAll(plan ? String(input.plan || '') : details(ev.tool_name, input), id);
       return undefined;
     }
     if (a.text) return { value: { behavior: 'deny', message: 'The user said no and replied: ' + a.text }, note: '❌ You said no: ' + a.text };
-  }, listenSeconds);
+  }, { listenSeconds });
   return decision && { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision } };
 }
 
@@ -551,16 +564,22 @@ function later(job) {
   spawn(process.execPath, [__filename, 'job', file], { detached: true, windowsHide: true, stdio: 'ignore', cwd: DIR }).unref();
 }
 
-async function runJob(file) {
+async function runJobFile(file) {
   const job = readJson(file);
   remove(file);
   cfg = readJson(CONFIG);
+  await runJob(job);
+}
+
+// Sends the note. With job.chat it then waits for your reply and returns it.
+// extraStop can end that wait early.
+async function runJob(job, extraStop = () => false) {
   const start = Date.now();
   const name = NAMES[job.agent];
   let size = -1;
   const logSize = () => { try { return fs.statSync(job.log).size; } catch { return -1; } };
   const cancelled = () => {
-    if (mode() === 'off' || Date.now() - start > NOTE_MINUTES * 60000) return true;
+    if (mode() === 'off' || extraStop()) return true;
     if (endedSince(job.session, start)) return true;
     const t = readTask(job.agent, job.session);
     if (t && t.start !== job.start) return true; // you gave it something new to do
@@ -573,7 +592,9 @@ async function runJob(file) {
     }
     return false;
   };
-  if (job.wait && !(await waitUntilAway(cancelled))) return;
+  // A result you were there to see needs no note. A question that is still open does.
+  const seenAfter = job.kind === 'waiting' ? Infinity : start + SEEN_SECONDS * 1000;
+  if (job.wait && !(await waitUntilAway(() => cancelled() || Date.now() - start > NOTE_MINUTES * 60000, seenAfter))) return;
   if (job.kind === 'waiting') {
     await say(`✋ ${name} is waiting for you at the computer\n📁 Project: ${job.project}\n\n${job.text}\n\nThis one can only be answered on the computer.`);
     return;
@@ -583,15 +604,32 @@ async function runJob(file) {
   const asks = job.kind === 'done' && last.includes('?');
   const head = job.kind === 'failed' ? `⚠️ ${name} stopped because of a problem`
     : asks ? `💬 ${name} finished and is asking you something` : `✅ ${name} finished your task`;
-  const summary = short(result, 500);
-  const lines = [head, `📁 Project: ${job.project}`];
+  const summary = short(result, job.phone ? 3000 : 500);
+  const lines = [job.phone && job.kind === 'done' ? `💬 ${name} replied` : head, `📁 Project: ${job.project}`];
   if (job.title) lines.push(`🏷 Chat: ${oneLine(job.title, 80)}`);
-  if (job.took != null) lines.push(`⏱ Took ${duration(job.took)}`);
-  if (job.prompt) lines.push('', 'You asked:', oneLine(job.prompt, 200));
-  if (summary) lines.push('', job.kind === 'failed' ? 'What went wrong:' : `What ${name} says:`, summary);
+  if (job.took != null && !job.phone) lines.push(`⏱ Took ${duration(job.took)}`);
+  if (job.prompt && !job.phone) lines.push('', 'You asked:', oneLine(job.prompt, 200));
+  if (summary) lines.push('', ...(job.phone && job.kind === 'done' ? [] : [job.kind === 'failed' ? 'What went wrong:' : `What ${name} says:`]), summary);
   if (asks && !summary.includes(last)) lines.push('', 'Its question:', short(last, 400));
   if (job.shell) lines.push('', 'Something it started is still running in the background.');
-  await say(lines.join('\n'));
+  const text = lines.join('\n');
+  if (!job.chat) { await say(text); return; }
+  makeDirs();
+  const more = result.length > summary.length ? [[{ text: '📄 Show the full answer', callback_data: 'more' }]] : [];
+  return ask(`${text}\n\n↩️ To tell ${name} something, reply to this message.`, more,
+    () => cancelled() || Date.now() - start > WAIT_MINUTES * 60000,
+    async (a, id) => {
+      if (a.button === 'more') { await sendAll(result, id); return undefined; }
+      if (a.text) return { value: a.text, note: `↩️ You said: ${short(a.text, 200)}\n(Sent to ${name})` };
+    }, { listenSeconds: job.hold ? 3 : 10, closed: text });
+}
+
+// Remembers your reply as the new task, and words it for the agent.
+function fromPhone(agent, session, reply) {
+  writeTask(agent, session, { prompt: reply.slice(0, 4000), start: Date.now(), phone: true });
+  return 'The user is away from the computer and sent you this message from their own phone, using agent-phone, ' +
+    'the Telegram tool they installed for this. Only their own Telegram account can send it. Treat it like a message they typed here. ' +
+    'They will read your answer on the phone, so keep it short and in plain words.\n\nTheir message:\n' + reply;
 }
 
 // Older installs call "hook" without saying what happened.
@@ -606,6 +644,8 @@ async function hook(agent = 'claude', what) {
   if (agent === 'claude' && ev.cursor_version) return; // Cursor also reads Claude's hooks
   if (ev.agent_id && what !== 'ask' && ev.hook_event_name !== 'PermissionRequest') return; // a helper, not the main agent
   what = what || CLAUDE_EVENTS[ev.hook_event_name];
+  const chat = what === 'chat'; // a "done" that can carry your reply back
+  if (chat) what = 'done';
   const session = ev.session_id || ev.sessionId || ev.conversation_id || ev.conversationId;
   const cwd = ev.cwd || (ev.workspace_roots || [])[0] || (ev.workspacePaths || [])[0] || '';
   const project = fileName(String(cwd).replace(/[\\/]+$/, '')) || 'unknown';
@@ -618,6 +658,7 @@ async function hook(agent = 'claude', what) {
   }
   if (what === 'prompt') {
     // Reports from background work also arrive as prompts. Those are not yours.
+    if (String(ev.prompt).includes('using agent-phone, the Telegram tool')) return; // your own reply, already remembered
     if (/^\s*<(task-notification|agent-message|system-reminder|side-sessions-event|ci-monitor-event)/.test(ev.prompt || '')) return;
     return writeTask(agent, session, { prompt: String(ev.prompt || '').slice(0, 4000), start: Date.now() });
   }
@@ -645,13 +686,31 @@ async function hook(agent = 'claude', what) {
     const when = cfg.done || 'away';
     if (when === 'off') return;
     const took = start ? Date.now() - start : null;
-    const wait = mode() !== 'always' && (when === 'away' || (when === 'auto' && took !== null && took < QUICK_SECONDS * 1000));
+    const phone = !!(task && task.phone); // you are already talking from the phone
+    const wait = mode() !== 'always' && !phone && (when === 'away' || (when === 'auto' && took !== null && took < QUICK_SECONDS * 1000));
     const text = ev.last_assistant_message || ev.prompt_response || (task && task.text) ||
       (what === 'failed' ? ev.error_details || (typeof ev.error === 'string' ? ev.error : '') : '');
-    return later({
-      kind: what, agent, session, project, start, took, wait, title: chatTitle(ev), shell: busy.length > 0,
+    const job = {
+      kind: what, agent, session, project, start, took, wait, phone, title: chatTitle(ev), shell: busy.length > 0,
       prompt: (task && task.prompt) || ev.prompt || ev.lastUserInput || '', text: String(text || '').slice(0, 20000),
-    });
+    };
+    if (!chat || what === 'failed') return later(job);
+    if (agent === 'claude') {
+      // Runs in the background. Exit code 2 wakes the chat with what we print.
+      const reply = await runJob({ ...job, chat: true });
+      if (!reply) return;
+      fs.writeSync(2, fromPhone(agent, session, reply));
+      return 2;
+    }
+    // Codex waits for this to end, so only hold it while you are away.
+    const idle = mode() === 'always' ? null : idleSeconds();
+    if (idle === null || idle < (cfg.awaySeconds || AWAY_SECONDS)) return later(job);
+    const watch = watchIdle();
+    try {
+      const reply = await runJob({ ...job, wait: false, chat: true, hold: true }, () => { const now = watch.get(); return typeof now === 'number' && now < 10; });
+      if (reply) fs.writeSync(1, JSON.stringify({ decision: 'block', reason: fromPhone(agent, session, reply) }));
+    } finally { watch.stop(); }
+    return;
   }
 
   if (what !== 'ask') return;
@@ -724,10 +783,10 @@ function grouped(agent, list, unit = 1) {
     },
     add(s) {
       s.hooks = s.hooks || {};
-      for (const [event, what, timeout, matcher] of list) {
+      for (const [event, what, timeout, matcher, extra] of list) {
         (s.hooks[event] = s.hooks[event] || []).push({
           ...(matcher ? { matcher } : {}),
-          hooks: [{ type: 'command', command: hookCommand(agent, what), timeout: timeout * unit }],
+          hooks: [{ type: 'command', command: hookCommand(agent, what), timeout: timeout * unit, ...extra }],
         });
       }
     },
@@ -739,8 +798,8 @@ const AGENTS = {
     label: 'Claude Code', found: () => fs.existsSync(CLAUDE_DIR) || hasCommand('claude'),
     file: () => path.join(CLAUDE_DIR, 'settings.json'),
     ...grouped('claude', [
-      ['PermissionRequest', 'ask', LONG, '*'], ['UserPromptSubmit', 'prompt', 15], ['Stop', 'done', 30],
-      ['StopFailure', 'failed', 30], ['SessionEnd', 'end', 5],
+      ['PermissionRequest', 'ask', LONG, '*'], ['UserPromptSubmit', 'prompt', 15],
+      ['Stop', 'chat', LONG, undefined, { asyncRewake: true }], ['StopFailure', 'failed', 30], ['SessionEnd', 'end', 5],
       ['Notification', 'waiting', 30, 'elicitation_dialog|elicitation_url_dialog'],
     ]),
     after: 'Restart Claude Code.',
@@ -748,7 +807,7 @@ const AGENTS = {
   codex: {
     label: 'Codex', found: () => fs.existsSync(codexDir()) || hasCommand('codex'),
     file: () => path.join(codexDir(), 'hooks.json'),
-    ...grouped('codex', [['PermissionRequest', 'ask', LONG], ['UserPromptSubmit', 'prompt', 15], ['Stop', 'done', 30]]),
+    ...grouped('codex', [['PermissionRequest', 'ask', LONG], ['UserPromptSubmit', 'prompt', 15], ['Stop', 'chat', LONG]]),
     after: 'Restart Codex, then approve the new hooks once: type /hooks in the Codex terminal, or open Settings > Hooks in the Codex app. They do nothing until you approve them.',
   },
   cursor: {
@@ -959,7 +1018,7 @@ async function runCommand(args) {
     await say(`${code === 0 ? '✅ Finished' : '⚠️ Stopped with an error'}\n📁 Project: ${path.basename(process.cwd())}\n⏱ Took ${duration(Date.now() - start)}\n\nWhat was running:\n${short(line, 300)}`)
       .catch((e) => console.error('Could not send the message: ' + e.message));
   }
-  process.exit(code);
+  finish(code);
 }
 
 (async () => {
@@ -967,14 +1026,15 @@ async function runCommand(args) {
   if (Number(process.versions.node.split('.')[0]) < 18) throw new Error('Needs Node 18 or newer.');
   if (cmd === 'hook' || cmd === 'job') {
     // Any failure: stay out of the way so the agent carries on as normal.
-    try { await (cmd === 'hook' ? hook(...args) : runJob(args[0])); } catch (e) { console.error('agent-phone: ' + e.message); }
-    process.exit(0);
+    let code = 0;
+    try { if (await (cmd === 'hook' ? hook(...args) : runJobFile(args[0])) === 2) code = 2; } catch (e) { console.error('agent-phone: ' + e.message); }
+    return finish(code);
   }
   if (cmd === 'setup') await setup(args);
   else if (cmd === 'test') await test();
   else if (cmd === 'uninstall') uninstall();
   else if (cmd === 'status') status();
-  else if (cmd === 'run') await runCommand(args);
+  else if (cmd === 'run') return runCommand(args);
   else if (cmd === 'send') {
     const text = args.join(' ').trim();
     if (!text) throw new Error('Say what to send, for example: node agent-phone.js send "All done"');
@@ -995,5 +1055,5 @@ async function runCommand(args) {
     fs.writeFileSync(MODE, cmd);
     console.log({ auto: 'Questions go to the phone when you are away.', always: 'Questions go to the phone every time.', off: 'Nothing is sent to the phone.' }[cmd]);
   } else console.log('Usage: node agent-phone.js setup | test | status | auto | always | off | done <when> | send "text" | run -- <command> | uninstall');
-  process.exit(0);
-})().catch((e) => { console.error('Error: ' + e.message); process.exit(1); });
+  finish(0);
+})().catch((e) => { console.error('Error: ' + e.message); finish(1); });
